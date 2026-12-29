@@ -1,0 +1,287 @@
+diff --git a/src/ProtonVPN.Service/Firewall/AppFilter.cs b/src/ProtonVPN.Service/Firewall/AppFilter.cs
+index be2a600d..8a3c5df9 100644
+--- a/src/ProtonVPN.Service/Firewall/AppFilter.cs
++++ b/src/ProtonVPN.Service/Firewall/AppFilter.cs
+@@ -65,13 +65,13 @@ public class AppFilter : IAppFilter
+ 
+                 _ipLayer.Apply(appliedLayer =>
+                 {
+-                    Guid guid = _ipFilter.DynamicSublayer.CreateAppFilter(
++                    Guid guid = _ipFilter.AddDynamicFilter(sublayer => sublayer.CreateAppFilter(
+                         new DisplayData("ProtonVPN app filter", ""),
+                         action,
+                         appliedLayer,
+                         14,
+                         path,
+-                        isDnsPortExcluded: action == Action.HardPermit);
++                        isDnsPortExcluded: action == Action.HardPermit));
+ 
+                     _list[path].Add(guid);
+                 }, [layer]);
+@@ -100,7 +100,7 @@ public class AppFilter : IAppFilter
+         {
+             foreach (Guid guid in previousGuids)
+             {
+-                _ipFilter.DynamicSublayer.DestroyFilter(guid);
++                _ipFilter.RemoveDynamicFilter(guid);
+             }
+         }
+     }
+@@ -114,7 +114,7 @@ public class AppFilter : IAppFilter
+ 
+         foreach (Guid guid in guids)
+         {
+-            _ipFilter.DynamicSublayer.DestroyFilter(guid);
++            _ipFilter.RemoveDynamicFilter(guid);
+         }
+ 
+         _list.Remove(path);
+diff --git a/src/ProtonVPN.Service/Firewall/Firewall.cs b/src/ProtonVPN.Service/Firewall/Firewall.cs
+index 35f0f945..19fb092c 100644
+--- a/src/ProtonVPN.Service/Firewall/Firewall.cs
++++ b/src/ProtonVPN.Service/Firewall/Firewall.cs
+@@ -123,8 +123,8 @@ internal class Firewall : IFirewall, IStartable
+                 _logger.Info<FirewallLog>("Restoring internet");
+ 
+                 _nrptWrapper.DeleteRule();
+-                _ipFilter.DynamicSublayer.DestroyAllFilters();
+-                _ipFilter.PermanentSublayer.DestroyAllFilters();
++                _ipFilter.RemoveAtOnce(SessionType.Dynamic, _ipFilter.DynamicSublayer.DestroyAllFilters);
++                _ipFilter.RemoveAtOnce(SessionType.Permanent, _ipFilter.PermanentSublayer.DestroyAllFilters);
+                 _serverAddressFilterCollection.Clear();
+                 _firewallItems.Clear();
+                 LeakProtectionEnabled = false;
+@@ -192,7 +192,7 @@ internal class Firewall : IFirewall, IStartable
+             // When downgrading from persistent (advanced kill switch) to dynamic filters, wipe any
+             // leftover permanent rules that might have been created in a previous session and are
+             // not tracked in-memory (e.g., after an app restart).
+-            _ipFilter.PermanentSublayer.DestroyAllFilters();
++            _ipFilter.RemoveAtOnce(SessionType.Permanent, _ipFilter.PermanentSublayer.DestroyAllFilters);
+         }
+ 
+         if (firewallParams.AddInterfaceFilters && firewallParams.InterfaceIndex != _lastParams.InterfaceIndex)
+@@ -248,7 +248,7 @@ internal class Firewall : IFirewall, IStartable
+ 
+                 if (permanentFilters.Count > 0)
+                 {
+-                    RemoveItems(permanentFilters, _lastParams.SessionType);
++                    _ipFilter.RemoveAtOnce(_lastParams.SessionType, () => RemoveItems(permanentFilters, _lastParams.SessionType));
+                     PermitFromNetworkInterface(4, firewallParams);
+                 }
+             }
+@@ -339,6 +339,11 @@ internal class Firewall : IFirewall, IStartable
+     }
+ 
+     private void EnableBaseLeakProtection(FirewallParams firewallParams)
++    {
++        _ipFilter.AddAtOnce(firewallParams.SessionType, () => AddBaseLeakProtectionFilters(firewallParams));
++    }
++
++    private void AddBaseLeakProtectionFilters(FirewallParams firewallParams)
+     {
+         // Add blocks first so that during cleanup (which follows insertion order) the block filters
+         // disappear before any exceptions, ensuring Proton processes always retain their bypass rules.
+diff --git a/src/ProtonVPN.Service/Firewall/IpFilter.cs b/src/ProtonVPN.Service/Firewall/IpFilter.cs
+index 7c73d612..dd7bb8d2 100644
+--- a/src/ProtonVPN.Service/Firewall/IpFilter.cs
++++ b/src/ProtonVPN.Service/Firewall/IpFilter.cs
+@@ -34,6 +34,10 @@ public class IpFilter : IStartable
+     private readonly ILogger _logger;
+     private const int PERMANENT_SUBLAYER_WEIGHT = 1000;
+     private const int DYNAMIC_SUBLAYER_WEIGHT = 1001;
++    private const uint ERROR_NO_TRANSACTION_IN_PROGRESS = 0x8032000D;
++    private const uint ERROR_TRANSACTION_IN_PROGRESS = 0x8032000E;
++
++    private readonly object _transactionLock = new();
+ 
+     public IpFilter(ILogger logger)
+     {
+@@ -58,6 +62,136 @@ public class IpFilter : IStartable
+         return type == SessionType.Dynamic ? DynamicSublayer : PermanentSublayer;
+     }
+ 
++    /// <summary>
++    /// Adds all filters of the action at once. Added one by one, the block filters are active before the permit filters
++    /// that belong to them, which breaks established loopback connections of other apps.
++    /// After an error the filters added before it stay in place, so that traffic remains blocked.
++    /// </summary>
++    /// <remarks>The action may only change filters of the given session type, and it may run a second time.</remarks>
++    public void AddAtOnce(SessionType type, System.Action action)
++    {
++        ChangeAtOnce(type, action, keepChangesAfterError: true);
++    }
++
++    /// <summary>
++    /// Removes all filters of the action at once, for the same reason. After an error all of them stay in place.
++    /// </summary>
++    /// <remarks>The action may only change filters of the given session type, and it may run a second time.</remarks>
++    public void RemoveAtOnce(SessionType type, System.Action action)
++    {
++        ChangeAtOnce(type, action, keepChangesAfterError: false);
++    }
++
++    private void ChangeAtOnce(SessionType type, System.Action action, bool keepChangesAfterError)
++    {
++        lock (_transactionLock)
++        {
++            Session session = type == SessionType.Dynamic ? DynamicInstance.Session : PermanentInstance.Session;
++            StartTransaction(session);
++
++            try
++            {
++                action();
++            }
++            catch
++            {
++                if (!keepChangesAfterError)
++                {
++                    TryAbortTransaction(session);
++                }
++                else if (!TryCommitTransaction(session))
++                {
++                    action();
++                }
++
++                throw;
++            }
++
++            if (!TryCommitTransaction(session))
++            {
++                // None of the changes took effect. Repeat them one by one rather than leave the traffic unblocked.
++                action();
++            }
++        }
++    }
++
++    /// <summary>
++    /// Adds a filter to the dynamic sublayer from outside the firewall class. Waits for a transaction of another thread,
++    /// because the filter would otherwise become part of it and disappear when it is aborted.
++    /// </summary>
++    public Guid AddDynamicFilter(Func<Sublayer, Guid> add)
++    {
++        lock (_transactionLock)
++        {
++            return add(DynamicSublayer);
++        }
++    }
++
++    /// <summary>
++    /// Removes a filter that was added with <see cref="AddDynamicFilter"/>.
++    /// </summary>
++    public void RemoveDynamicFilter(Guid filterId)
++    {
++        lock (_transactionLock)
++        {
++            DynamicSublayer.DestroyFilter(filterId);
++        }
++    }
++
++    private void StartTransaction(Session session)
++    {
++        try
++        {
++            session.StartTransaction();
++        }
++        catch (NetworkFilterException e) when (e.Code == ERROR_TRANSACTION_IN_PROGRESS)
++        {
++            _logger.Error<FirewallLog>("Aborting a transaction that was left open.", e);
++            if (!TryAbortTransaction(session))
++            {
++                throw;
++            }
++
++            session.StartTransaction();
++        }
++    }
++
++    // Returns false when none of the changes took effect and the session is out of the transaction. Throws when the session
++    // may still be in it: changes made then would seem to succeed without taking effect.
++    private bool TryCommitTransaction(Session session)
++    {
++        try
++        {
++            session.CommitTransaction();
++            return true;
++        }
++        catch (NetworkFilterException e)
++        {
++            _logger.Error<FirewallLog>("Failed to commit the filter changes, aborting.", e);
++            if (!TryAbortTransaction(session))
++            {
++                throw;
++            }
++
++            return false;
++        }
++    }
++
++    // Returns whether the session is out of the transaction.
++    private bool TryAbortTransaction(Session session)
++    {
++        try
++        {
++            session.AbortTransaction();
++            return true;
++        }
++        catch (NetworkFilterException e)
++        {
++            _logger.Error<FirewallLog>("Failed to abort the transaction.", e);
++            return e.Code == ERROR_NO_TRANSACTION_IN_PROGRESS;
++        }
++    }
++
+     public void CloseSession(NetworkFilter.IpFilter instance, Sublayer sublayer)
+     {
+         if (instance.Session.Type == SessionType.Permanent)
+diff --git a/src/ProtonVPN.Service/Firewall/PermittedRemoteAddress.cs b/src/ProtonVPN.Service/Firewall/PermittedRemoteAddress.cs
+index 28c8afc5..2d881a25 100644
+--- a/src/ProtonVPN.Service/Firewall/PermittedRemoteAddress.cs
++++ b/src/ProtonVPN.Service/Firewall/PermittedRemoteAddress.cs
+@@ -70,12 +70,12 @@ public class PermittedRemoteAddress : IPermittedRemoteAddress
+             {
+                 _ipLayer.ApplyToIpv6(layer =>
+                 {
+-                    Guid guid = _ipFilter.DynamicSublayer.CreateRemoteNetworkIPFilter(
++                    Guid guid = _ipFilter.AddDynamicFilter(sublayer => sublayer.CreateRemoteNetworkIPFilter(
+                         new DisplayData("ProtonVPN permit remote address", ""),
+                         action,
+                         layer,
+                         14,
+-                        NetworkAddress.FromIpv6(networkAddress.Ip.ToString(), networkAddress.Subnet));
++                        NetworkAddress.FromIpv6(networkAddress.Ip.ToString(), networkAddress.Subnet)));
+ 
+                     _list[address].Add(guid);
+                 });
+@@ -84,12 +84,12 @@ public class PermittedRemoteAddress : IPermittedRemoteAddress
+             {
+                 _ipLayer.ApplyToIpv4(layer =>
+                 {
+-                    Guid guid = _ipFilter.DynamicSublayer.CreateRemoteNetworkIPFilter(
++                    Guid guid = _ipFilter.AddDynamicFilter(sublayer => sublayer.CreateRemoteNetworkIPFilter(
+                         new DisplayData("ProtonVPN permit remote address", ""),
+                         action,
+                         layer,
+                         14,
+-                        NetworkAddress.FromIpv4(networkAddress.Ip.ToString(), networkAddress.GetSubnetMaskString()));
++                        NetworkAddress.FromIpv4(networkAddress.Ip.ToString(), networkAddress.GetSubnetMaskString())));
+ 
+                     _list[address].Add(guid);
+                 });
+@@ -110,7 +110,7 @@ public class PermittedRemoteAddress : IPermittedRemoteAddress
+ 
+         foreach (Guid guid in _list[address])
+         {
+-            _ipFilter.DynamicSublayer.DestroyFilter(guid);
++            _ipFilter.RemoveDynamicFilter(guid);
+         }
+ 
+         _list.Remove(address);
+@@ -129,7 +129,7 @@ public class PermittedRemoteAddress : IPermittedRemoteAddress
+         {
+             foreach (Guid guid in previousGuids)
+             {
+-                _ipFilter.DynamicSublayer.DestroyFilter(guid);
++                _ipFilter.RemoveDynamicFilter(guid);
+             }
+         }
+     }

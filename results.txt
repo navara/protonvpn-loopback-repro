@@ -1,0 +1,39 @@
+Results of wfp-repro.ps1, ProtonVPN 5.1.10 filter library, Windows 11 build 26300, PowerShell 7.6.11, VPN connected, elevated, 2026-12-29.
+Condensed from the console output. No round failed to run.
+
+"stalled"  the connection was dead until the end of the round, 3 s or more
+"ended"    Windows reported an error for the connection
+new        one new connection about every 15 ms; "refused" is always error 10013
+gap        a pause the script makes between adding the blocks and the loopback permits, not a time measured in the app
+
+Socket kinds: v4 = IPv4, dual = IPv6 socket to 127.0.0.1 (the .NET default), v6 = ::1, slow = like dual but sends every 80 ms,
+write = like dual, the client keeps writing without waiting for an answer (second run only)
+
+RUN 1, all cases, 137 s, with an earlier version of the script: no kind "write", no T8, and 8 rounds of T7 instead of 16
+Case                                       existing: v4 / dual / v6 / slow                   new: v4, dual, v6
+C0 no filter                               fine, 3 of 3 rounds each                          0 of 548 refused
+C1 block stays, IPv4 layer only            2 stalled / 2 ended 10054 / 2 fine / 2 stalled    v4 and dual refused, v6 fine
+C2 block stays, IPv6 layer only            2 fine / 2 fine / 2 stalled / 2 fine              v6 refused, v4 and dual fine
+C3 block stays, both layers                stalled, 3 of 3 rounds each                       refused; Windows names the block filters of the test
+C4 hard block stays, both layers           stalled, 2 of 2 rounds each                       refused
+C5 permits first, then blocks (4.3.5)      fine, 3 of 3 rounds each                          0 of 593 refused
+T1 one by one (5.1.10), gap 70 ms          stalled, 5 of 5 rounds each                       82 refused, during the gap
+T2 one transaction, gap 70 ms              fine, 5 of 5 rounds each                          0 of 1067 refused
+T3 one by one, IPv4 only, gap 100 ms       2 stalled / 2 stalled / 2 fine / 2 stalled        v4 and dual refused during the gap
+T4 one by one, gap 30 ms                   3 stalled / 3 stalled / 3 stalled / 3 fine        refused during the gap
+T5 one by one, gap 130 ms                  stalled, 3 of 3 rounds each                       refused during the gap
+T6 one by one, gap 600 ms                  stalled, 2 of 2 rounds each                       refused during the gap
+T7 removal one by one                      2 / 2 / 3 / 1 of 8 rounds stalled                 41 refused, in the same rounds
+
+RUN 2, -Short, 105 s
+Case                                       existing: v4 / dual / v6 / slow / write           new: v4, dual, v6
+C0 no filter                               fine, 3 of 3 rounds each                          0 of 550 refused
+C5 permits first, then blocks (4.3.5)      fine, 3 of 3 rounds each                          0 of 531 refused
+T1 one by one (5.1.10), gap 70 ms          dead in 5 of 5 rounds each: all stalled, except   77 refused, during the gap
+                                           dual 1 x ended 10054, write 5 x ended 10054
+                                           after 8 to 14 ms
+T2 one transaction, gap 70 ms              fine, 5 of 5 rounds each                          0 of 1040 refused
+T7 removal one by one                      dead in 8 / 9 / 7 / 6 / 8 of 16 rounds            157 refused, in the same rounds
+T8 removal in one transaction              fine, 16 of 16 rounds each                        0 of 5088 refused
+
+The library listed the loopback permit before the block in 19 of 64 pairs (T7, run 1), 81 of 160 (T7, run 2) and 63 of 160 (T8, run 2).
